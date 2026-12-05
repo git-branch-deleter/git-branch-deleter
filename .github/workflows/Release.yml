@@ -1,64 +1,56 @@
-name: Release
-
-# To make a release:
-#
-# 1. Update Cargo.toml version and CHANGELOG.md on main
-# 2. Run workflow https://github.com/git-branch-deleter/git-branch-deleter/actions/workflows/Release.yml on main
-# 3. Done!
+name: Release git-branch-deleter
+permissions:
+  contents: none # Minimal default permissions
 
 on:
-  workflow_dispatch: # This workflow can only be triggered manually.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Make sure regular CI passes before we make a release.
   ci:
+    permissions:
+      contents: read # For actions/checkout in CI.yml
     uses: ./.github/workflows/CI.yml
 
-  # After regular CI passes we publish to crates.io and push a git tag.
-  publish-and-tag:
+  release:
     needs: ci
-    runs-on: ubuntu-latest
     environment:
       name: crates.io
       url: https://crates.io/crates/git-branch-deleter
-    permissions:
-      contents: write # So we can push a tag.
-    outputs:
-      VERSION: ${{ steps.version.outputs.VERSION }}
-      TAG_NAME: ${{ steps.version.outputs.TAG_NAME }}
-    steps:
-      - uses: actions/checkout@v3
-      - run: cargo publish -p git-branch-deleter
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: version
-        id: version
-        run: |
-          version=$(cargo read-manifest --manifest-path Cargo.toml | jq --raw-output .version)
-          echo "VERSION=${version}" >> $GITHUB_OUTPUT
-          echo "TAG_NAME=v${version}" >> $GITHUB_OUTPUT
-      - name: push tag
-        run: |
-          git tag ${{ steps.version.outputs.TAG_NAME }}
-          git push origin ${{ steps.version.outputs.TAG_NAME }}
-
-  # Lastly, create a GitHub release. Note that the secret crates.io token is
-  # inaccessible to this job. That is good since we run some third party code.
-  release:
-    needs: publish-and-tag
     runs-on: ubuntu-latest
     permissions:
-      contents: write # So we can create a release.
+      contents: write # git push
+      id-token: write # https://crates.io/docs/trusted-publishing
     steps:
-      - uses: actions/checkout@v3
-      - run: cargo install parse-changelog@0.6.4 --locked
-      - name: create release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: true # Needed for git push below
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      # Figure out what tag to use
+      - name: calculate version
+        id: version
         run: |
-          notes="$(parse-changelog CHANGELOG.md ${{ needs.publish-and-tag.outputs.VERSION }})"
-          title="${{ needs.publish-and-tag.outputs.TAG_NAME }}"
-          gh release create --title "$title" --notes "$notes" ${{ needs.publish-and-tag.outputs.TAG_NAME }}
+          version=$(cargo read-manifest --manifest-path ./Cargo.toml | jq --raw-output .version)
+          echo "GIT_TAG=v${version}" >> $GITHUB_OUTPUT
+
+      # Try to cargo publish git-branch-deleter. If this succeeds we will tag the
+      # release. This is because we don't want to have a situation where a
+      # version exists at crates.io but not as a git tag.
+      - run: cargo publish -p git-branch-deleter
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      # Push the tag to git.
+      - name: push tag
+        env:
+          THE_GIT_TAG: ${{ steps.version.outputs.GIT_TAG }}
+        run: |
+          git tag ${THE_GIT_TAG}
+          git push origin ${THE_GIT_TAG}
+
+      # Do not create a GitHub release. That is only done for public-api and
+      # cargo-public-api. A git tag is sufficient for git-branch-deleter.
